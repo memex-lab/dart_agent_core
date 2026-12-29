@@ -17,6 +17,20 @@ ModelConfig _cfg([String model = 'fake-model']) =>
 UserMessage _msg(String text, {int timestamp = 1}) =>
     UserMessage([TextPart(text)], timestamp: timestamp);
 
+Tool _tool(String name, {List<String> required = const ['query']}) => Tool(
+  name: name,
+  description: name,
+  parameterMode: ToolParameterMode.object,
+  parameters: {
+    'type': 'object',
+    'properties': {
+      for (final field in required) field: {'type': 'string'},
+    },
+    'required': required,
+  },
+  executable: (Map<String, dynamic> args) async => args,
+);
+
 void main() {
   group('Sha256LLMRequestHash', () {
     test('same inputs → same hash', () {
@@ -106,6 +120,95 @@ void main() {
       expect(a, isNot(b));
       expect(a, isNot(none));
       expect(b, isNot(none));
+    });
+
+    test('tools present vs absent flips hash', () {
+      const h = Sha256LLMRequestHash();
+      final without = h.compute(
+        messages: [_msg('hi')],
+        tools: null,
+        modelConfig: _cfg(),
+      );
+      final withTool = h.compute(
+        messages: [_msg('hi')],
+        tools: [_tool('lookup_notes')],
+        modelConfig: _cfg(),
+      );
+      expect(without, isNot(withTool));
+    });
+
+    test('tool schema change flips hash', () {
+      const h = Sha256LLMRequestHash();
+      final a = h.compute(
+        messages: [_msg('hi')],
+        tools: [
+          _tool('lookup_notes', required: const ['query']),
+        ],
+        modelConfig: _cfg(),
+      );
+      final b = h.compute(
+        messages: [_msg('hi')],
+        tools: [
+          _tool('lookup_notes', required: const ['query', 'limit']),
+        ],
+        modelConfig: _cfg(),
+      );
+      expect(a, isNot(b));
+    });
+
+    test('tool order flips hash', () {
+      const h = Sha256LLMRequestHash();
+      final a = h.compute(
+        messages: [_msg('hi')],
+        tools: [_tool('alpha'), _tool('beta')],
+        modelConfig: _cfg(),
+      );
+      final b = h.compute(
+        messages: [_msg('hi')],
+        tools: [_tool('beta'), _tool('alpha')],
+        modelConfig: _cfg(),
+      );
+      expect(a, isNot(b));
+    });
+
+    test('message order flips hash', () {
+      const h = Sha256LLMRequestHash();
+      final a = h.compute(
+        messages: [_msg('one'), _msg('two')],
+        tools: null,
+        modelConfig: _cfg(),
+      );
+      final b = h.compute(
+        messages: [_msg('two'), _msg('one')],
+        tools: null,
+        modelConfig: _cfg(),
+      );
+      expect(a, isNot(b));
+    });
+
+    test('temperature and maxTokens flip hash', () {
+      const h = Sha256LLMRequestHash();
+      final baseline = h.compute(
+        messages: [_msg('hi')],
+        tools: null,
+        modelConfig: ModelConfig(model: 'fake-model', temperature: 0.2),
+      );
+      final hotter = h.compute(
+        messages: [_msg('hi')],
+        tools: null,
+        modelConfig: ModelConfig(model: 'fake-model', temperature: 0.9),
+      );
+      final capped = h.compute(
+        messages: [_msg('hi')],
+        tools: null,
+        modelConfig: ModelConfig(
+          model: 'fake-model',
+          temperature: 0.2,
+          maxTokens: 32,
+        ),
+      );
+      expect(baseline, isNot(hotter));
+      expect(baseline, isNot(capped));
     });
 
     test('timestamp is stripped by default — UserMessages with different '
