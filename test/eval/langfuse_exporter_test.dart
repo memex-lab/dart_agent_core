@@ -4,6 +4,7 @@ import 'dart:convert';
 import 'package:dart_agent_core/dart_agent_core.dart';
 import 'package:dart_agent_core/eval.dart';
 import 'package:dio/dio.dart';
+import 'package:logging/logging.dart';
 import 'package:test/test.dart';
 
 import '_helpers.dart';
@@ -422,5 +423,177 @@ void main() {
       await exporter.dispose();
       expect(adapter.calls, isEmpty);
     });
+
+    test(
+      'accepted traces with rejected scores log and do not fail dispose',
+      () async {
+        final records = <LogRecord>[];
+        final sub = Logger('LangfuseClient').onRecord.listen(records.add);
+        addTearDown(sub.cancel);
+
+        final adapter = _CapturingAdapter(responseCodes: [200, 400]);
+        final cfg = LangfuseConfig(
+          host: 'https://example.invalid',
+          publicKey: 'pk',
+          secretKey: 'sk',
+          flushAt: 100,
+          flushInterval: const Duration(milliseconds: 20),
+          maxRetries: 0,
+          requestTimeout: const Duration(seconds: 1),
+        );
+        final exporter = _exporter(adapter, cfg);
+
+        await exporter.onRunEnd(
+          runName: 'r',
+          suiteName: 's',
+          aggregateScores: {'pass@1': 1.0},
+        );
+        await exporter.dispose();
+
+        expect(adapter.calls, hasLength(2));
+        expect(adapter.calls[0].path, endsWith('/api/public/otel/v1/traces'));
+        expect(adapter.calls[1].path, endsWith('/api/public/scores'));
+        expect(
+          records.where((record) => record.level >= Level.SEVERE),
+          isNotEmpty,
+        );
+        expect(
+          records.map((record) => record.message).join('\n'),
+          contains('Langfuse flush hit non-retryable error'),
+        );
+      },
+    );
+
+    test(
+      'eval report stays passed when Langfuse rejects scores after traces',
+      () async {
+        final adapter = _CapturingAdapter(responseCodes: [200, 400]);
+        final cfg = LangfuseConfig(
+          host: 'https://example.invalid',
+          publicKey: 'pk',
+          secretKey: 'sk',
+          flushAt: 100,
+          flushInterval: const Duration(milliseconds: 20),
+          maxRetries: 0,
+          requestTimeout: const Duration(seconds: 1),
+        );
+        final runner = EvalRunner(
+          environment: _ScoreRejectEnvironment(),
+          harnessFactory: _ScoreRejectHarnessFactory(),
+          exporters: [_exporter(adapter, cfg)],
+        );
+
+        final report = await runner.runSuite(
+          runName: 'score_reject_run',
+          suite: EvalSuite(
+            name: 'score_reject_suite',
+            agentName: 'agent',
+            kind: SuiteKind.regression,
+            tasks: [_ScoreRejectTask()],
+          ),
+          concurrency: 1,
+        );
+
+        expect(report.taskPassRate, 1.0);
+        expect(report.trials.single.trial.status, TrialStatus.passed);
+        expect(
+          adapter.calls.where(
+            (call) => call.path.endsWith('/api/public/otel/v1/traces'),
+          ),
+          isNotEmpty,
+        );
+        expect(
+          adapter.calls.where(
+            (call) => call.path.endsWith('/api/public/scores'),
+          ),
+          isNotEmpty,
+        );
+      },
+    );
   });
+}
+
+class _ScoreRejectEnvironment implements EvalEnvironment {
+  @override
+  Future<EvalContext> prepare({
+    required Trial trial,
+    required EvalTask task,
+  }) async {
+    return EvalContext(
+      clock: const SystemEvalClock(),
+      llmClient: FakeLLMClient([textReply('unused')]),
+      controller: AgentController(),
+    );
+  }
+
+  @override
+  Future<void> dispose(EvalContext context) async {
+    context.controller.close();
+  }
+}
+
+class _ScoreRejectHarnessFactory implements AgentHarnessFactory {
+  @override
+  Future<AgentHarnessSession> create({
+    required EvalTask task,
+    required Trial trial,
+    required EvalContext context,
+  }) async {
+    return _ScoreRejectSession();
+  }
+}
+
+class _ScoreRejectSession implements AgentHarnessSession {
+  @override
+  Future<({Transcript transcript, Outcome outcome})> run() async {
+    return (
+      transcript: emptyTranscript(),
+      outcome: const Outcome(environmentState: {'ok': true}),
+    );
+  }
+
+  @override
+  Future<void> dispose() async {}
+}
+
+class _ScoreRejectTask implements EvalTask {
+  @override
+  String get id => 'score_reject_task';
+
+  @override
+  String get description => 'passes even if score upload fails';
+
+  @override
+  Map<String, dynamic> get input => const {};
+
+  @override
+  Map<String, String> get metadata => const {};
+
+  @override
+  ReferenceSolution? get referenceSolution => null;
+
+  @override
+  List<Grader> get graders => [_AlwaysPassGrader()];
+
+  @override
+  int get trialsPerRun => 1;
+
+  @override
+  Duration? get timeout => const Duration(seconds: 5);
+}
+
+class _AlwaysPassGrader extends CodeGrader {
+  @override
+  String get name => 'always_pass';
+
+  @override
+  Future<List<Assertion>> computeAssertions({
+    required Trial trial,
+    required Transcript transcript,
+    required Outcome outcome,
+    required EvalContext context,
+    ReferenceSolution? referenceSolution,
+  }) async {
+    return [Assertion(description: 'always passes', passed: true)];
+  }
 }
