@@ -1,0 +1,7 @@
+{
+  "notes": [
+    {"id": "n1", "text": "Atlas pilot launch planned for January 12."},
+    {"id": "n2", "text": "Atlas pilot moved to January 19. This replaces January 12."},
+    {"id": "n3", "text": "We picked SQLite for Atlas so field notes would work without a connection."}
+  ]
+}
